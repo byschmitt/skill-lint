@@ -1,8 +1,9 @@
 """Review local Markdown instructions without executing them."""
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,13 @@ class Rule(NamedTuple):
         word, _, action = self.key.partition(" ")
         return word.lower(), action
 
+    def alternative(self):
+        for lang, yes, no in [("en", "always", r"do not|don't|don’t"),
+                              ("pt", "sempre", "não")]:
+            match = re.fullmatch(f"({yes}|{no}) (.+)", self.key.casefold().rstrip(".!"))
+            if match:
+                return lang, match[2], match[1] == yes
+
     def publishing(self):
         text = self.key.casefold().rstrip(".!")
         for lang, negative, positive in [
@@ -56,7 +64,7 @@ class Rule(NamedTuple):
 
 
 IMPERATIVE = re.compile(
-    r"^(?:never|always|do not|don't|nunca|sempre|não|use|run|execute|publish|"
+    r"^(?:never|always|do not|don't|don’t|nunca|sempre|não|use|run|execute|publish|"
     r"automatically publish|publique|wait|aguarde|check|verify|verifique|"
     r"avoid|evite|keep|mantenha|read|leia|write|escreva|test|teste|"
     r"see|refer to|veja|consulte)\s+\S", re.I)
@@ -184,7 +192,7 @@ def files(paths, scan):
     return sorted(found)
 
 
-def load(paths, scan=False, prose=False):
+def load(paths, scan=False, prose=False, coverage=None, verbose=True):
     result, copies, empty, seen = [], [], [], {}
     targets = files(paths, scan)
     for path in targets:
@@ -207,7 +215,10 @@ def load(paths, scan=False, prose=False):
         if not items:
             empty.append(path)
         result.extend(items)
-    if scan:
+    if scan and coverage is not None:
+        coverage.update(files=len(targets), empty=len(empty), copies=len(copies),
+                        prose=sum(r.prose for r in result))
+    if scan and verbose:
         print("skill-lint    scan")
         print(f"{len(targets)} files | {len(result)} unique rules by source | "
               f"{len(empty)} empty | {len(copies)} copies")
@@ -248,12 +259,139 @@ def tokenizer(model):
         raise ValueError("Token tables unavailable. Check local TIKTOKEN_CACHE_DIR.") from None
 
 
-def compare(base, candidate, model, encoder):
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def report(base, conflicts, repeats, tokens, coverage, mode, model):
+    counts = Counter(digest(r.key) for r in base)
+    refs = {digest(r.key) for r, _ in repeats if REFERENCE.match(r.key)}
+    return dict(version=1, mode=mode, model=digest(model) if model else None,
+                coverage=coverage, rules=len(base), rule_ids=dict(sorted(counts.items())),
+                conflicts=len(conflicts), conflict_ids=sorted(conflicts), repeats=len(repeats),
+                repeated_tokens=tokens,
+                duplicate_groups=[dict(id=k, occurrences=n,
+                                       kind="reference" if k in refs else "rule")
+                                  for k, n in sorted(counts.items()) if n > 1])
+
+
+def number(n):
+    return type(n) is int and n >= 0
+
+
+def valid_id(key):
+    return isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)
+
+
+def validate(old, current):
+    if not isinstance(old, dict) or not old.keys() >= current.keys():
+        raise ValueError
+    if not number(old["version"]) or old["version"] != current["version"]:
+        raise ValueError("Unsupported baseline version.")
+    for field in ("mode", "model"):
+        if old[field] != current[field]:
+            raise ValueError(f"Incompatible baseline {field}.")
+    c = old["coverage"]
+    if not isinstance(c, dict) or c.keys() != current["coverage"].keys():
+        raise ValueError
+    if not all(number(v) for v in c.values()) or not all(
+            number(old[k]) for k in ("rules", "conflicts", "repeats", "repeated_tokens")):
+        raise ValueError
+    sources = c["files"] - c["empty"] - c["copies"]
+    ids, conflicts = old["rule_ids"], old["conflict_ids"]
+    if not isinstance(ids, dict) or not isinstance(conflicts, list):
+        raise ValueError
+    if not all(valid_id(k) and number(n) and 0 < n <= sources for k, n in ids.items()):
+        raise ValueError
+    if not all(valid_id(k) for k in conflicts) or len(set(conflicts)) != len(conflicts):
+        raise ValueError
+    if (not 0 < sources <= old["rules"] == sum(ids.values())
+            or c["prose"] > old["rules"] or (old["mode"] == "lists" and c["prose"])
+            or old["conflicts"] != len(conflicts) or len(conflicts) > len(ids)*(len(ids)-1)//2
+            or old["repeats"] != old["rules"] - len(ids)
+            or bool(old["repeats"]) != bool(old["repeated_tokens"])):
+        raise ValueError
+    groups = old["duplicate_groups"]
+    expected = {k: n for k, n in ids.items() if n > 1}
+    if not isinstance(groups, list) or len(groups) != len(expected):
+        raise ValueError
+    for g in groups:
+        if (not isinstance(g, dict) or g["kind"] not in ("rule", "reference")
+                or not number(g["occurrences"]) or expected.pop(g["id"]) != g["occurrences"]):
+            raise ValueError
+
+
+def differences(path, current):
+    try:
+        targets = files([path], False)
+        old = json.loads(targets[0].read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, IndexError, RecursionError):
+        raise ValueError("Cannot read baseline. Supply a local UTF-8 JSON report.") from None
+    try:
+        validate(old, current)
+    except (KeyError, TypeError, ValueError) as error:
+        if isinstance(error, ValueError) and str(error):
+            raise
+        raise ValueError("Invalid baseline report. Check fields and counts.") from None
+    before, after = Counter(old["rule_ids"]), Counter(current["rule_ids"])
+    a, b = set(old["conflict_ids"]), set(current["conflict_ids"])
+    return dict(new_rules=(after-before).total(), removed_rules=(before-after).total(),
+                new_conflicts=len(b-a), resolved_conflicts=len(a-b),
+                repeats=current["repeats"]-old["repeats"],
+                repeated_tokens=current["repeated_tokens"]-old["repeated_tokens"])
+
+
+def render(data, fmt):
+    if fmt == "json":
+        print(json.dumps(data, sort_keys=True))
+        return
+    if fmt == "markdown":
+        print("# skill-lint scan\n")
+        print(f"Mode: {data['mode']} | Tokens: " + ("model" if data["model"] else "estimate"))
+        for k, v in data["coverage"].items():
+            print(f"- {k}: {v}")
+        for k in ("rules", "conflicts", "repeats", "repeated_tokens"):
+            print(f"- {k.replace('_', ' ')}: {data[k]}")
+        if data["duplicate_groups"]:
+            print("\n## Duplicate groups\n")
+            for g in data["duplicate_groups"]:
+                print(f"- {g['kind']} `{g['id']}` ({g['occurrences']} occurrences)")
+    if "delta" in data:
+        print("\n" + ("## " if fmt == "markdown" else "") + "Baseline changes\n")
+        for k, v in data["delta"].items():
+            value = f"{v:+d}" if v else "0"
+            print(f"- {k.replace('_', ' ')}: {value}")
+
+
+def compare(base, candidate, model, encoder, data=None, verbose=True):
     scan = candidate is None
     exact, directives, actions = defaultdict(list), defaultdict(list), defaultdict(list)
     literal, suspected, repeats = [], [], []
 
+    variants, alternatives = defaultdict(list), []
+
+    conflict_ids = set()
+
+    def record(group, rule, matches):
+        if not matches:
+            return
+        if not scan:
+            group.append((rule, matches))
+            return
+        if group is not alternatives:
+            group.append((rule, matches[:1]))
+        if data is None and group is not alternatives:
+            return
+        if rule.key not in exact:
+            for other in matches:
+                pair = "".join(sorted((digest(rule.key), digest(other.key))))
+                conflict_ids.add(digest(pair))
+                if group is alternatives:
+                    group.append((rule, [other]))
+
     def index(rule):
+        if scan and (variant := rule.alternative()):
+            variants[variant].append(rule)
         exact[rule.key].append(rule)
         word, action = rule.directive()
         if word in OPPOSITE and action:
@@ -269,18 +407,28 @@ def compare(base, candidate, model, encoder):
     for rule in base if scan else candidate:
         word, action = rule.directive()
         matches = directives.get((OPPOSITE.get(word), action))
-        if matches:
-            literal.append((rule, matches[:1] if scan else matches))
+        record(literal, rule, matches)
         publishing = rule.publishing()
         if publishing:
             lang, positive = publishing
             matches = actions.get((lang, not positive))
-            if matches:
-                suspected.append((rule, matches[:1] if scan else matches))
+            record(suspected, rule, matches)
+        if scan and (variant := rule.alternative()):
+            lang, task, positive = variant
+            record(alternatives, rule, variants.get((lang, task, not positive)))
         if rule.key in exact:
             repeats.append((rule, exact[rule.key][:1] if scan else exact[rule.key]))
-        if scan:
+        elif scan:
             index(rule)
+
+    if encoder is None:
+        total = (sum(len(r.key) for r, _ in repeats) + 3) // 4
+    else:
+        total = sum(len(encoder.encode_ordinary(r.key)) for r, _ in repeats)
+    if scan and data is not None:
+        data.update(report(base, conflict_ids, repeats, total, **data))
+        if not verbose:
+            return int(bool(conflict_ids or repeats))
 
     references = []
     if scan:
@@ -291,6 +439,7 @@ def compare(base, candidate, model, encoder):
     for title, group, severity, confidence in [
             ("C01  Possible conflict", literal, "high", "high"),
             ("C02  Suspected conflict (automatic publishing)", suspected, "high", "medium"),
+            ("C03  Suspected conflict (opposite instructions)", alternatives, "high", "medium"),
             ("D01  Repeated rule", duplicates, "medium", "high"),
             ("R01  Repeated reference", references, "low", "medium")]:
         for rule, sources in group:
@@ -306,13 +455,11 @@ def compare(base, candidate, model, encoder):
             else:
                 print("  Review which instruction applies.")
 
-    count = len(literal) + len(suspected)
+    count = len(literal) + len(suspected) + len(alternatives)
     if not count and not repeats:
         print("\nNo matches found for the patterns checked.")
-    if encoder is None:
-        tokens = "~" + str((sum(len(r.key) for r, _ in repeats) + 3) // 4)
-    else:
-        tokens = str(sum(len(encoder.encode_ordinary(r.key)) for r, _ in repeats))
+    tokens = ("~" if encoder is None else "") + str(total)
+    if encoder is not None:
         print(f"\nModel: {safe(model)} ({safe(encoder.name)})")
     print(f"\n{count} possible conflict{'s' if count != 1 else ''} | "
           f"{len(repeats)} repeat{'s' if len(repeats) != 1 else ''} | "
@@ -332,6 +479,8 @@ def main():
     parser.add_argument("paths", nargs="+", type=Path)
     parser.add_argument("--model", help="Count repeated tokens using cached tiktoken tables")
     if scan:
+        parser.add_argument("--format", choices=("text", "json", "markdown"), default="text")
+        parser.add_argument("--baseline", type=Path, help="Compare with a previous JSON scan")
         parser.add_argument("--lists-only", action="store_true", help="Skip prose paragraphs")
     else:
         parser.add_argument("--add", required=True, action="append", type=Path)
@@ -343,7 +492,9 @@ def main():
         parser.error("Specify --add exactly once.")
     try:
         encoder = tokenizer(args.model)
-        base = load(args.paths, scan, scan and not args.lists_only)
+        verbose = not scan or args.format == "text"
+        coverage = {}
+        base = load(args.paths, scan, scan and not args.lists_only, coverage, verbose)
         candidate = None if scan else load(args.add)
     except OSError as error:
         parser.error(f"Cannot read {error.filename}. Check path and permissions.")
@@ -352,7 +503,19 @@ def main():
     if not base or candidate == []:
         side = "scan" if scan else "base" if not base else "candidate"
         parser.error(f"No evaluable rules in {side}. Example: - Use Python 3.")
-    return compare(base, candidate, args.model, encoder)
+    if not scan:
+        return compare(base, candidate, args.model, encoder)
+    data = dict(coverage=coverage, mode="lists" if args.lists_only else "full", model=args.model)
+    if verbose and not args.baseline:
+        return compare(base, candidate, args.model, encoder)
+    status = compare(base, candidate, args.model, encoder, data, verbose)
+    if args.baseline:
+        try:
+            data["delta"] = differences(args.baseline, data)
+        except ValueError as error:
+            parser.error(str(error))
+    render(data, args.format)
+    return status
 
 
 if __name__ == "__main__":

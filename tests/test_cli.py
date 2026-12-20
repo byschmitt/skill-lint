@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -26,6 +27,64 @@ class CliTests(unittest.TestCase):
         path = self.folder / name
         path.write_text(text, encoding="utf-8")
         return path
+
+    def scan_json(self, status, *args):
+        return json.loads(self.run_cli(status, "scan", self.folder, "--format", "json", *args))
+
+    def test_private_reports(self):
+        for name in ("secretA.md", "secretB.md", "secretC.md"):
+            self.file(name, "- Use secret123.\n- See secret.md.\n- Use secret123.")
+        data = self.scan_json(1)
+        self.assertEqual((6, 4), (data["rules"], data["repeats"]))
+        self.assertEqual([("reference", 3), ("rule", 3)], sorted(
+            (g["kind"], g["occurrences"]) for g in data["duplicate_groups"]))
+        for fmt in ("json", "markdown"):
+            args = ("scan", self.folder, "--format", fmt)
+            out = self.run_cli(1, *args)
+            self.assertEqual(out, self.run_cli(1, *args))
+            for private in ("secret", self.folder.name, "Use ", "See "):
+                self.assertNotIn(private, out)
+            for group in data["duplicate_groups"]:
+                self.assertIn(group["id"], out)
+
+    def test_opposite_actions(self):
+        a = self.file("a.md", "Always run tests.\n\nSempre execute testes.")
+        b = self.file("b.md", "Do not publish tests.\n\nNão execute scripts.")
+        self.assertEqual(0, self.scan_json(0)["conflicts"])
+        b.write_text("Do not run tests.\n\nNão execute testes.", encoding="utf-8")
+        self.assertEqual(2, self.scan_json(1)["conflicts"])
+        self.assertEqual(2, self.run_cli(1, "scan", a, b).count("C03"))
+
+    def test_baseline_changes(self):
+        a = self.file("a.md", "- Always run tests.\n- Never run tests.\n- Keep")
+        self.file("b.md", "- Keep")
+        old = self.scan_json(1)
+        path = self.file("old.json", json.dumps(old))
+        args = ("--baseline", path)
+        a.rename(self.folder / "z.md")
+        self.assertEqual({0}, set(self.scan_json(1, *args)["delta"].values()))
+        self.file("z.md", "\n- Sempre execute testes.\n- Não execute testes.")
+        delta = self.scan_json(1, *args)["delta"]
+        self.assertEqual(dict(new_rules=2, removed_rules=3, new_conflicts=1,
+                              resolved_conflicts=1, repeats=-1, repeated_tokens=-1), delta)
+        for fmt in ("text", "markdown"):
+            out = self.run_cli(1, "scan", self.folder, *args, "--format", fmt)
+            self.assertIn("resolved conflicts: +1", out)
+            self.assertIn("repeated tokens: -1", out)
+
+    def test_bad_baseline(self):
+        self.file("a.md", "- Use Python.")
+        data = self.scan_json(0)
+        for change in (None, {"version": True}, {"mode": "lists"}, {"model": "x"},
+                       {"rules": 2}, {"conflict_ids": [None]}, {"coverage": []},
+                       {"repeated_tokens": 1}, {"version": 99}):
+            path = self.file("old.json", "{" if change is None else json.dumps(data | change))
+            result = subprocess.run([sys.executable, "-B", "skill_lint.py", "scan",
+                                     self.folder, "--format", "json", "--baseline", path],
+                                    capture_output=True, encoding="utf-8", timeout=10)
+            self.assertEqual((2, ""), (result.returncode, result.stdout))
+            self.assertIn("baseline", result.stderr.lower())
+            self.assertNotIn("Traceback", result.stderr)
 
     def test_demo_matches_readme(self):
         output = self.run_cli(1, "demo/AGENTS.md", "--add", "demo/SKILL.md")

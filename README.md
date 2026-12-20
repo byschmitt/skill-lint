@@ -1,4 +1,4 @@
-# skill-lint v0.3
+# skill-lint v0.4
 
 Review a skill before loading it with your project instructions. Run this from
 the repository root with Python 3.12. Only the standard library is required.
@@ -94,6 +94,39 @@ Neither tells you whether files load together or whether to remove a rule.
   “See AGENTS.md.” or “Consulte regras.md.” Different instructions
   containing the same link are not grouped. Keep useful pointers.
 
+## Compare revisions locally
+
+Run these commands from the repository root in a UTF-8 shell. Keep reports
+outside the scanned directory, especially Markdown reports. The shell
+creates the files. A scan of demo returns 1 because it has findings.
+
+```sh
+python skill_lint.py scan demo --format json > baseline.json
+python skill_lint.py scan demo --baseline baseline.json
+python skill_lint.py scan demo --baseline baseline.json --format json
+python skill_lint.py scan demo --baseline baseline.json --format markdown
+```
+
+With unchanged inputs all six changes are zero. Exit status describes
+current findings, even when nothing changed. JSON schema version 1 includes
+coverage, normalized rule IDs with source counts, unique conflict pair IDs,
+repeat and repeated token totals and one group per repeated key (rule or
+reference). Three sources give three occurrences and two repeats.
+Text keeps the original first-match locations for C01 and C02, so its
+alert count may differ from the distinct pairs in compact reports.
+
+A baseline must be a local UTF-8 JSON scan with the same schema version,
+reading mode (including `--lists-only`) and model choice. Compare the same
+scope yourself. Moving rules or changing line numbers leaves IDs intact.
+The delta counts added and removed occurrences separately, new and resolved
+pairs separately, then signed changes in repeats and repeated tokens.
+Only basic consistency is checked. A baseline is not authenticated.
+
+JSON and Markdown omit wording, paths, filenames and raw model names.
+IDs use unsalted SHA-256 of normalized UTF-8 keys or sorted pairs of rule
+hashes. Someone can guess common rules and compare hashes or link reports.
+Review before sharing. Keep stderr and detailed text private.
+
 ## Patterns and privacy
 
 Use single-line UTF-8 lists with -, *, +, 1. or 1). Initial YAML and
@@ -102,7 +135,7 @@ For compatibility, --add skips + and numbered single words ending in a
 period. Scan accepts both. Simple bold, inline backticks, short leading
 labels followed by a colon and space, and extra whitespace are removed
 for comparison. A meaningful prefix can be mistaken for a label.
-Reports show original wording with wrapped prose joined. Keep terminal output private.
+Default text reports show original wording with wrapped prose joined. Keep terminal output private.
 
 - C01 pairs Always/Never or Sempre/Nunca with identical remaining text.
   Only the first word ignores case.
@@ -110,6 +143,11 @@ Reports show original wording with wrapped prose joined. Keep terminal output pr
   For example, “Never publish without permission.” and “Publish automatically
   after completion.” require review. Automatic publishing could already
   include approval. Only a short list of publishing phrases matches.
+- C03 (scan only, high severity, medium confidence) matches “Always run
+  tests.” against “Do not run tests.” or “Sempre execute testes.” against
+  “Não execute testes.” The action must match within a language ignoring
+  case and final periods or exclamation marks. Contractions also match.
+  Case-sensitive names can give false positives.
 - D01 compares normalized text with case and punctuation intact.
 
 These checks miss paraphrases, translations, complex Markdown and context.
@@ -135,8 +173,32 @@ predict billing or what an agent loads.
 
 - 0 for help or no findings in the checked patterns.
 - 1 for any finding, even informational references alone.
-- 2 for usage, model or read errors, no rules overall in scan, or
+- 2 for usage, baseline, model or read errors, no rules overall in scan, or
   no rules on either required side of --add.
 
 Run `python -B -m unittest discover -s tests -v` with Python 3.12.
 The model count integration test requires cached gpt-4 tables.
+
+## Test in GitHub Actions
+
+Example only. The optional tokenizer tests can skip without local tables.
+
+```yaml
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -B -m unittest discover -s tests -v
+```
+
+[MIT License](LICENSE)
