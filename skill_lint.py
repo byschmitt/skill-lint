@@ -32,6 +32,7 @@ class Rule(NamedTuple):
     line: int
     text: str
     key: str
+    prose: bool
 
     def display(self):
         print(f"  {safe(self.path)}:{self.line}   {safe(self.text)}")
@@ -54,11 +55,25 @@ class Rule(NamedTuple):
                 return lang, True
 
 
-def rules(path, data, scan):
+IMPERATIVE = re.compile(
+    r"^(?:never|always|do not|don't|nunca|sempre|não|use|run|execute|publish|"
+    r"automatically publish|publique|wait|aguarde|check|verify|verifique|"
+    r"avoid|evite|keep|mantenha|read|leia|write|escreva|test|teste|"
+    r"see|refer to|veja|consulte)\s+\S", re.I)
+REFERENCE = re.compile(
+    r"^(?:(?:see|refer to|veja|consulte)\s+.*(?:\.md\b|https?://|\]\(|#)|"
+    r"<?https?://\S+>?$|\[.+?\]\([^)]+\)[.!]?$|[\w./-]+\.md[.]?$)", re.I)
+
+
+def blocks(data, scan, prose):
+    """Emit list items and whole paragraphs, including narrative for filtering later."""
+    parents = []  # Content columns of open list items.
+    paragraph = []
+    continuation = False
     lines = data.decode("utf-8-sig").splitlines()
     yaml = bool(lines and lines[0].strip() == "---")
     fence = ""
-    for number, line in enumerate(lines, 1):
+    for number, line in enumerate(lines + [""], 1):
         content = line.strip()
         if yaml:
             if number > 1 and content in ("---", "..."):
@@ -69,24 +84,66 @@ def rules(path, data, scan):
                 fence = ""
             continue
         opening = re.match(r"(`{3,}|~{3,})", content)
-        if opening:
-            fence = opening[1]
-            continue
         item = re.match(r"([-*+]|\d+[.)])\s+(.+)", content)
-        if not item:
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        indented = indent >= 4
+        if scan and content:
+            while parents and indent < parents[-1]:
+                parents.pop()
+            base = parents[-1] if parents else 0
+            if indent >= base + 4:
+                item = opening = None
+            elif item:
+                parents.append(len(line[:line.index(content) + item.start(2)].expandtabs(4)))
+                opening = re.match(r"(`{3,}|~{3,})", item[2])
+        heading = re.fullmatch(r"=+|-+", content)
+        if heading:
+            paragraph.clear()
+        if prose and content and not (opening or item or heading or indented
+                                      or content.startswith(("#", ">", "|"))
+                                      or "|" in content):
+            if not continuation:
+                if not paragraph:
+                    start = number
+                paragraph.append(content)
             continue
-        marker, text = item.groups()
-        if not scan and (marker == "+" or
-                         (marker[0].isdigit() and re.fullmatch(r"\w+\.", text))):
-            continue
+        if paragraph:
+            yield start, " ".join(paragraph), True
+            paragraph.clear()
+        if not content:
+            continuation = False
+        elif opening:
+            fence = opening[1]
+            continuation = False
+        elif item:
+            continuation = True
+            marker, text = item.groups()
+            if not scan and (marker == "+" or
+                             (marker[0].isdigit() and re.fullmatch(r"\w+\.", text))):
+                continue
+            yield number, text, False
+        elif content.startswith(">"):
+            continuation = True
+        elif content.startswith("#"):
+            continuation = False
+
+
+def rules(path, data, scan, prose):
+    for number, text, is_prose in blocks(data, scan, prose):
         plain = re.sub(r"\*\*(.+?)\*\*|__(.+?)__|`([^`]+)`",
                        lambda m: next(g for g in m.groups() if g), text)
         key = " ".join(plain.split())
+        if is_prose and (key.endswith(("?", ":")) or text.startswith("`")):
+            continue
         prefix, sep, rest = key.partition(": ")
-        if sep and re.fullmatch(r"[\w -]{1,48}", prefix):
+        label_allowed = not is_prose or text.startswith(("**", "__")) or prefix.lower() in OPPOSITE
+        if label_allowed and sep and re.fullmatch(r"[\w -]{1,48}", prefix):
             key = prefix + " " + rest if prefix.lower() in OPPOSITE else rest
+        if is_prose and not IMPERATIVE.match(key):
+            continue
         if key:
-            yield Rule(label(path), number, text, key)
+            yield Rule(label(path), number, text, key, is_prose)
 
 
 def files(paths, scan):
@@ -127,7 +184,7 @@ def files(paths, scan):
     return sorted(found)
 
 
-def load(paths, scan=False):
+def load(paths, scan=False, prose=False):
     result, copies, empty, seen = [], [], [], {}
     targets = files(paths, scan)
     for path in targets:
@@ -139,7 +196,7 @@ def load(paths, scan=False):
                 continue
             seen[key] = path
         try:
-            items = list(rules(path, data, scan))
+            items = list(rules(path, data, scan, prose))
         except UnicodeError:
             raise ValueError(f"Cannot read {safe(path)}. Check UTF-8 encoding.") from None
         if scan:
@@ -154,6 +211,7 @@ def load(paths, scan=False):
         print("skill-lint    scan")
         print(f"{len(targets)} files | {len(result)} unique rules by source | "
               f"{len(empty)} empty | {len(copies)} copies")
+        print(f"{sum(r.prose for r in result)} prose rules (included above)")
         for path in empty:
             print("  No rules:", safe(label(path)))
         for path, original in copies:
@@ -224,15 +282,26 @@ def compare(base, candidate, model, encoder):
         if scan:
             index(rule)
 
-    for title, group in [("C01  Possible conflict", literal),
-                         ("C02  Suspected conflict (automatic publishing)", suspected),
-                         ("D01  Repeated rule", repeats)]:
+    references = []
+    if scan:
+        references = [pair for pair in repeats if REFERENCE.match(pair[0].key)]
+        duplicates = [pair for pair in repeats if not REFERENCE.match(pair[0].key)]
+    else:
+        duplicates = repeats
+    for title, group, severity, confidence in [
+            ("C01  Possible conflict", literal, "high", "high"),
+            ("C02  Suspected conflict (automatic publishing)", suspected, "high", "medium"),
+            ("D01  Repeated rule", duplicates, "medium", "high"),
+            ("R01  Repeated reference", references, "low", "medium")]:
         for rule, sources in group:
-            print("\n" + title)
+            rating = f" [severity: {severity} | confidence: {confidence}]" if scan else ""
+            print("\n" + title + rating)
             for source in sources:
                 source.display()
             rule.display()
-            if group is repeats:
+            if group is references:
+                print("  Informational only. Separate readers may need this reference.")
+            elif group is duplicates:
                 print("  Check whether both copies are needed.")
             else:
                 print("  Review which instruction applies.")
@@ -262,7 +331,9 @@ def main():
                     epilog="Example: " + EXAMPLE + " or python skill_lint.py scan demo")
     parser.add_argument("paths", nargs="+", type=Path)
     parser.add_argument("--model", help="Count repeated tokens using cached tiktoken tables")
-    if not scan:
+    if scan:
+        parser.add_argument("--lists-only", action="store_true", help="Skip prose paragraphs")
+    else:
         parser.add_argument("--add", required=True, action="append", type=Path)
     if len(sys.argv) == 1:
         parser.print_help()
@@ -272,7 +343,7 @@ def main():
         parser.error("Specify --add exactly once.")
     try:
         encoder = tokenizer(args.model)
-        base = load(args.paths, scan)
+        base = load(args.paths, scan, scan and not args.lists_only)
         candidate = None if scan else load(args.add)
     except OSError as error:
         parser.error(f"Cannot read {error.filename}. Check path and permissions.")

@@ -207,3 +207,121 @@ class CliTests(unittest.TestCase):
         self.assertIn("Model: gpt-4 (cl100k_base)", out.splitlines())
         self.assertTrue(out.strip().endswith("| 1 repeated tokens"), out)
         self.assertNotIn("~", out)
+
+    def test_wrapped_paragraphs_and_list_mode(self):
+        en = "Do not use timeouts or sleeps to synchronize tests. Wait for explicit signals."
+        pt = "Não use esperas fixas para sincronizar testes. Aguarde sinais explícitos."
+        a = self.file("a.md", "# Rules\n" + en.replace(". Wait", ".\nWait")
+                      + "\n\n" + pt.replace(". Aguarde", ".\nAguarde"))
+        b = self.file("b.md", f"- {en}\n+ {pt}")
+        out = self.run_cli(1, "scan", a, b)
+        self.assertIn("2 prose rules", out)
+        self.assertIn("a.md:2   " + en, out)
+        self.assertIn("a.md:5   " + pt, out)
+        self.assertEqual(out.count("severity: medium | confidence: high"), 2)
+        self.assertIn("2 repeats", out)
+        self.assertIn("0 prose rules", self.run_cli(0, "scan", "--lists-only", a, b))
+        self.run_cli(2, "scan", a, "--lists-only")
+        self.run_cli(2, a, "--add", b)
+
+    def test_nested_lists_in_both_modes(self):
+        path = self.file("family.md", """1. Primeiro
+   - Filho
+     - Neto
+       - Bisneto
+     - Outro neto
+2. Segundo
+
+    - Filho após linha em branco
+""")
+        for flags in ([], ["--lists-only"]):
+            with self.subTest(flags=flags):
+                out = self.run_cli(0, "scan", path, *flags)
+                self.assertIn("7 unique rules", out)
+                self.assertIn("0 prose rules", out)
+
+    def test_nested_fences_and_isolated_code(self):
+        path = self.file("code.md", """- Parent
+    + Child
+      ~~~
+      - Hidden
+Run hidden.
+      ~~~
+    - ```text
+      * Hidden again
+      ```
+    + Sibling
+
+# Outside
+
+    - Code
+    Never count this.
+    ```
+- Last
+""")
+        for flags in ([], ["--lists-only"]):
+            with self.subTest(flags=flags):
+                out = self.run_cli(0, "scan", path, *flags)
+                self.assertIn("4 unique rules", out)
+                self.assertIn("0 prose rules", out)
+
+    def test_prose_exclusions(self):
+        a = self.file("a.md", """---
+Always skip YAML.
+---
+# Run heading
+Use heading
+===========
+
+A story about work.
+Run inside the story.
+
+Example: Run the example.
+
+~~~
+Execute fenced code.
+~~~
+
+    Never count code.
+    - Run code.
+
+> Use quoted text.
+Never count a lazy quote.
+
+Run header | Notes
+--- | ---
+Use row | Notes
+
+- Keep this.
+  Run continuation.
+Always ignore lazy continuation.
+
+Execute checks.
+
+Use Python.
+
+Run tests.
+""")
+        out = self.run_cli(0, "scan", a)
+        self.assertIn("4 unique rules", out)
+        self.assertIn("3 prose rules", out)
+
+    def test_prose_confidence(self):
+        a = self.file("a.md", "Always run tests.\n\nNunca publique sem autorização.")
+        b = self.file("b.md", "- Never run tests.\n- Publique automaticamente após concluir.")
+        out = self.run_cli(1, "scan", a, b)
+        self.assertIn("C01  Possible conflict [severity: high | confidence: high]", out)
+        self.assertIn("C02  Suspected conflict (automatic publishing) "
+                      "[severity: high | confidence: medium]", out)
+        self.assertIn("2 possible conflicts", out)
+
+    def test_informational_references(self):
+        data = "- [Guide](guide.md)\n- https://example.org\n- See AGENTS.md.\n- Consulte regras.md."
+        a = self.file("a.md", data)
+        b = self.file("b.md", data)
+        out = self.run_cli(1, "scan", a, b)
+        self.assertEqual(out.count("R01  Repeated reference [severity: low | confidence: medium]"), 4)
+        self.assertNotIn("D01", out)
+        self.assertIn("4 repeats", out)
+        self.assertIn("a.md:3", out)
+        self.assertIn("b.md:3", out)

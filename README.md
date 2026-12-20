@@ -1,4 +1,4 @@
-# skill-lint v0.2
+# skill-lint v0.3
 
 Review a skill before loading it with your project instructions. Run this from
 the repository root with Python 3.12. Only the standard library is required.
@@ -36,6 +36,7 @@ rule applies, edit manually if needed, then run the same command again.
 ```sh
 python skill_lint.py scan demo
 python skill_lint.py scan demo demo/SKILL.md
+python skill_lint.py scan demo --lists-only
 python skill_lint.py scan demo --model gpt-4
 ```
 
@@ -53,6 +54,46 @@ the first occurrence of each normalized rule counts. Each later source
 repeating it points to the first. Conflicts can occur inside one file too.
 A report describes the selected files only. Copies imply no actual savings.
 
+### Reading paragraphs
+
+By default, scan also recognizes paragraphs starting with common English or
+Portuguese directives such as Never, Always, Do not, Nunca, Sempre, Não,
+Use, Run or Execute. For example, these two lines form one rule at line 1.
+
+```text
+Do not use timeouts or sleeps to synchronize tests.
+Wait for explicit signals.
+```
+
+Separate paragraphs with a blank line. Simple wraps become spaces. The
+prose count is part of the unique total, based on the first occurrence
+per source. Use `scan --lists-only` for a v0.2-style comparison. The
+`--add` command still reads lists only.
+
+Both scan modes track the content column of each parent list item across
+blank lines. A child marker or fence can start up to three spaces past
+that column. Dedenting out of the list closes its context. With no parent,
+four leading spaces indicate code. Use a separate heading to clearly end
+a list before an indented code example.
+
+Scan skips headings, quotes, pipe tables and unmarked list continuations.
+This is a heuristic. Unusual spacing, shell pipelines, uncommon verbs
+and directives buried in narrative can be missed. Narrative beginning
+with a recognized verb can look like an instruction.
+
+### Scan priorities
+
+Severity indicates review order. Confidence describes the text pattern.
+Neither tells you whether files load together or whether to remove a rule.
+
+- C01 has high severity and high confidence for literal opposition.
+- C02 has high severity and medium confidence because approval is uncertain.
+- D01 has medium severity and high confidence for identical normalized rules.
+- R01 has low severity and medium confidence for a repeated standalone
+  Markdown link, HTTP(S) URL, Markdown path or short pointer such as
+  “See AGENTS.md.” or “Consulte regras.md.” Different instructions
+  containing the same link are not grouped. Keep useful pointers.
+
 ## Patterns and privacy
 
 Use single-line UTF-8 lists with -, *, +, 1. or 1). Initial YAML and
@@ -61,7 +102,7 @@ For compatibility, --add skips + and numbered single words ending in a
 period. Scan accepts both. Simple bold, inline backticks, short leading
 labels followed by a colon and space, and extra whitespace are removed
 for comparison. A meaningful prefix can be mistaken for a label.
-Reports show original lines. Keep terminal output private.
+Reports show original wording with wrapped prose joined. Keep terminal output private.
 
 - C01 pairs Always/Never or Sempre/Nunca with identical remaining text.
   Only the first word ignores case.
@@ -77,7 +118,7 @@ them, following document links, downloading tables or sending content.
 
 ## Repeated tokens
 
-The default ~ estimate divides total normalized D01 characters by four,
+The default ~ estimate divides total normalized repeat characters (D01 and R01) by four,
 rounding up once. Each repeated candidate line counts once in --add.
 For tokenizer counts, install optional tiktoken and set TIKTOKEN_CACHE_DIR
 to a local directory containing its verified tables. Prepare the cache
@@ -86,14 +127,14 @@ and `python -c "import tiktoken; tiktoken.encoding_for_model('gpt-4')"`.
 This setup downloads public tables only. Use --model after scan or with
 --add. Model mapping follows tiktoken, including its recognized prefixes.
 Missing packages, unmapped names or unavailable tables produce an error
-without an estimate. Each D01 string is encoded separately as ordinary
+without an estimate. Each repeated string is encoded separately as ordinary
 text. Counts exclude formatting, prompts and message overhead and cannot
 predict billing or what an agent loads.
 
 ## Exit codes
 
 - 0 for help or no findings in the checked patterns.
-- 1 for findings requiring review.
+- 1 for any finding, even informational references alone.
 - 2 for usage, model or read errors, no rules overall in scan, or
   no rules on either required side of --add.
 
