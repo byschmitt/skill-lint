@@ -1,31 +1,74 @@
-# skill-lint v0.4
+# skill-lint v0.4.1
 
-Review a skill before loading it with your project instructions. Run this from
-the repository root with Python 3.12. Only the standard library is required.
+Will a new skill contradict your project rules? Compare local Markdown
+files and see the two lines behind each warning. Scan a collection to
+find repeated instructions or check what changed since your last review.
+
+Works offline with Python 3.12 and the standard library. Supports English
+and Portuguese. No API key required.
+
+## Install as an agent skill
+
+With Node.js and npx available, run
 
 ```sh
-python skill_lint.py demo/AGENTS.md --add demo/SKILL.md
+npx skills add byschmitt/skill-lint
 ```
 
-This example exits with status 1. Its output is:
+For a manual project install, copy the following files from this repository
+into the directory for your agent. Preserve the folder structure.
+
+- Codex uses `.agents/skills/skill-lint/`
+- Claude Code uses `.claude/skills/skill-lint/`
 
 ```text
-skill-lint    + demo/SKILL.md
+skill-lint/
+  SKILL.md
+  LICENSE
+  scripts/
+    skill_lint.py
+```
+
+Example request to your agent
+
+> Use skill-lint to compare AGENTS.md with proposed/SKILL.md. Show the
+> possible conflicts first and leave both files unchanged.
+
+## Try the CLI
+
+From the repository root, run the bundled example directly with Python.
+No agent installation is required.
+
+```sh
+python -I -B scripts/skill_lint.py examples/project.md --add examples/candidate.md
+```
+
+Exit code 1 is expected. Both files mention Python and disagree on testing.
+
+```text
+skill-lint    + examples/candidate.md
 
 C01  Possible conflict
-  demo/AGENTS.md:2   Always run tests before release.
-  demo/SKILL.md:5   Never run tests before release.
+  examples/project.md:2   Always run tests before release.
+  examples/candidate.md:2   Never run tests before release.
   Review which instruction applies.
 
 D01  Repeated rule
-  demo/AGENTS.md:3   Use Python 3.
-  demo/SKILL.md:6   Use Python 3.
+  examples/project.md:3   Use Python 3.
+  examples/candidate.md:3   Use Python 3.
   Check whether both copies are needed.
 
 1 possible conflict | 1 repeat | ~4 repeated tokens
 ```
 
 ## Review your files
+
+Run from your project directory with the path to the installed script.
+For example, with the manual Codex layout, run
+
+```sh
+python -I -B ".agents/skills/skill-lint/scripts/skill_lint.py" "AGENTS.md" --add "proposed/SKILL.md"
+```
 
 List one or more base paths before `--add` and one candidate after it.
 Each finding lists base locations first and the candidate last. Decide which
@@ -34,12 +77,13 @@ rule applies, edit manually if needed, then run the same command again.
 ## Scan a collection
 
 ```sh
-python skill_lint.py scan demo
-python skill_lint.py scan demo demo/SKILL.md
-python skill_lint.py scan demo --lists-only
-python skill_lint.py scan demo --model gpt-4
+python -I -B scripts/skill_lint.py scan examples
+python -I -B scripts/skill_lint.py scan examples examples/candidate.md
+python -I -B scripts/skill_lint.py scan examples --lists-only
+python -I -B scripts/skill_lint.py scan examples --model gpt-4
 ```
 
+The last command requires the optional tokenizer setup below.
 The first two commands produce the same report. Both start with
 `2 files | 4 unique rules by source | 0 empty | 0 copies`.
 Explicit local files can have any extension. Directories include .md and
@@ -98,13 +142,13 @@ Neither tells you whether files load together or whether to remove a rule.
 
 Run these commands from the repository root in a UTF-8 shell. Keep reports
 outside the scanned directory, especially Markdown reports. The shell
-creates the files. A scan of demo returns 1 because it has findings.
+creates the files. A scan of `examples` returns 1 because it has findings.
 
 ```sh
-python skill_lint.py scan demo --format json > baseline.json
-python skill_lint.py scan demo --baseline baseline.json
-python skill_lint.py scan demo --baseline baseline.json --format json
-python skill_lint.py scan demo --baseline baseline.json --format markdown
+python -I -B scripts/skill_lint.py scan examples --format json > baseline.json
+python -I -B scripts/skill_lint.py scan examples --baseline baseline.json
+python -I -B scripts/skill_lint.py scan examples --baseline baseline.json --format json
+python -I -B scripts/skill_lint.py scan examples --baseline baseline.json --format markdown
 ```
 
 With unchanged inputs all six changes are zero. Exit status describes
@@ -158,7 +202,7 @@ them, following document links, downloading tables or sending content.
 
 The default ~ estimate divides total normalized repeat characters (D01 and R01) by four,
 rounding up once. Each repeated candidate line counts once in --add.
-For tokenizer counts, install optional tiktoken and set TIKTOKEN_CACHE_DIR
+For tokenizer counts, install optional tiktoken in a virtual environment (isolated Python ignores user site packages) and set TIKTOKEN_CACHE_DIR
 to a local directory containing its verified tables. Prepare the cache
 separately on a connected machine using the same environment variable
 and `python -c "import tiktoken; tiktoken.encoding_for_model('gpt-4')"`.
@@ -175,6 +219,8 @@ predict billing or what an agent loads.
 - 1 for any finding, even informational references alone.
 - 2 for usage, baseline, model or read errors, no rules overall in scan, or
   no rules on either required side of --add.
+
+## Tests
 
 Run `python -B -m unittest discover -s tests -v` with Python 3.12.
 The model count integration test requires cached gpt-4 tables.

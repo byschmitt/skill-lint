@@ -7,12 +7,13 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "skill_lint.py"
 
 
 class CliTests(unittest.TestCase):
     def run_cli(self, status, *args):
         result = subprocess.run(
-            [sys.executable, "-B", "skill_lint.py", *args], cwd=ROOT,
+            [sys.executable, "-B", SCRIPT, *args], cwd=ROOT,
             capture_output=True, encoding="utf-8", timeout=10)
         self.assertEqual(status, result.returncode, result.stdout + result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -79,15 +80,41 @@ class CliTests(unittest.TestCase):
                        {"rules": 2}, {"conflict_ids": [None]}, {"coverage": []},
                        {"repeated_tokens": 1}, {"version": 99}):
             path = self.file("old.json", "{" if change is None else json.dumps(data | change))
-            result = subprocess.run([sys.executable, "-B", "skill_lint.py", "scan",
+            result = subprocess.run([sys.executable, "-B", SCRIPT, "scan",
                                      self.folder, "--format", "json", "--baseline", path],
                                     capture_output=True, encoding="utf-8", timeout=10)
             self.assertEqual((2, ""), (result.returncode, result.stdout))
             self.assertIn("baseline", result.stderr.lower())
             self.assertNotIn("Traceback", result.stderr)
 
+    def test_skill_layout(self):
+        manifest = ROOT / "SKILL.md"
+        self.assertEqual([manifest], list(ROOT.rglob("SKILL.md")))
+        start, header, body = manifest.read_text(encoding="utf-8").split("---", 2)
+        self.assertEqual("", start)
+        self.assertIn("name: skill-lint", header.splitlines())
+        self.assertIn("license: MIT", header.splitlines())
+        self.assertRegex(header, r"description: \S")
+        self.assertIn(SCRIPT.relative_to(ROOT).as_posix(), body)
+        self.assertFalse((ROOT / "examples/candidate.md").read_text().startswith("---"))
+
+    def test_isolated_install_from_another_directory(self):
+        installed = self.folder / "agent skills" / "skill-lint" / "scripts"
+        installed.mkdir(parents=True)
+        script = installed / SCRIPT.name
+        script.write_bytes(SCRIPT.read_bytes())
+        base = self.file("project rules.md", "- Always test.")
+        candidate = self.file("new skill.md", "- Never test.")
+        for args, status in [([base, "--add", candidate], 1), (["scan", base], 0)]:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-S", script, *args],
+                cwd=self.folder, capture_output=True, encoding="utf-8", timeout=10)
+            self.assertEqual(status, result.returncode, result.stderr)
+            self.assertEqual(bool(status), "C01" in result.stdout)
+        self.assertEqual([script], list(installed.iterdir()))
+
     def test_demo_matches_readme(self):
-        output = self.run_cli(1, "demo/AGENTS.md", "--add", "demo/SKILL.md")
+        output = self.run_cli(1, "examples/project.md", "--add", "examples/candidate.md")
         self.assertIn(output, (ROOT / "README.md").read_text(encoding="utf-8"))
         self.assertIn("1 possible conflict | 1 repeat | ~4 repeated tokens", output)
         self.assertLess(output.index("C01"), output.index("D01"))
@@ -146,7 +173,7 @@ class CliTests(unittest.TestCase):
     def test_usage(self):
         self.assertIn("Example", self.run_cli(0, "--help"))
         self.assertIn("Example", self.run_cli(2))
-        self.run_cli(2, "demo/AGENTS.md")
+        self.run_cli(2, "examples/project.md")
         self.run_cli(2, "a", "--add", "b", "--add", "c")
 
     def test_ponytail_numbered(self):
@@ -223,8 +250,8 @@ class CliTests(unittest.TestCase):
         self.assertIn("1 files", self.run_cli(0, "scan", self.folder, link))
 
     def test_model_missing(self):
-        result = subprocess.run([sys.executable, "-B", "-S", "skill_lint.py",
-                                 "scan", "demo", "--model", "gpt-4"],
+        result = subprocess.run([sys.executable, "-B", "-S", SCRIPT,
+                                 "scan", "examples", "--model", "gpt-4"],
                                 cwd=ROOT, capture_output=True, encoding="utf-8")
         self.assertEqual(2, result.returncode)
         self.assertIn("Install optional tiktoken", result.stderr)
@@ -234,7 +261,7 @@ class CliTests(unittest.TestCase):
         import importlib.util
         if not importlib.util.find_spec("tiktoken"):
             self.skipTest("Requires tiktoken")
-        out = self.run_cli(2, "scan", "demo", "--model", "unknown-synthetic")
+        out = self.run_cli(2, "scan", "examples", "--model", "unknown-synthetic")
         self.assertIn("Unknown model", out)
         self.assertNotIn("repeated tokens", out)
 
@@ -251,7 +278,7 @@ class CliTests(unittest.TestCase):
                 with self.subTest(cache=state):
                     if state == "corrupt":
                         (cache / "9b5ad71b2ce5302211f9c61530b329a4922fc6a4").write_bytes(b"invalid")
-                    out = self.run_cli(2, "scan", "demo", "--model", "gpt-4")
+                    out = self.run_cli(2, "scan", "examples", "--model", "gpt-4")
                     self.assertIn("Token tables unavailable", out)
                     self.assertNotIn("repeated tokens", out)
 
