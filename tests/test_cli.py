@@ -89,3 +89,121 @@ class CliTests(unittest.TestCase):
         self.assertIn("Example", self.run_cli(2))
         self.run_cli(2, "demo/AGENTS.md")
         self.run_cli(2, "a", "--add", "b", "--add", "c")
+
+    def test_ponytail_numbered(self):
+        a = self.file("Ponytail.md", "---\n- Skip\n---\n1. **Simplicity:** Use `Python`.\n"
+                      "2) **Never** add dependencies.\n~~~\n+ Skip\n~~~")
+        b = self.file("other.md", "* Use Python.\n- Always add dependencies.\n- Skip")
+        for args in [(a, "--add", b), ("scan", self.folder)]:
+            out = self.run_cli(1, *args)
+            self.assertIn("Ponytail.md:4", out)
+            self.assertIn("Ponytail.md:5", out)
+            self.assertIn("other.md:2", out)
+            self.assertIn("1 possible conflict | 1 repeat", out)
+            self.assertNotIn("Skip", out)
+
+    def test_coverage_and_copies(self):
+        for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
+            self.file(name, "+ Test.\n- Test.")
+        for name in (".git", "node_modules", ".venv", "custom"):
+            (self.folder / name).mkdir()
+            self.file(name + "/bad.md", "- Never test")
+        self.file("custom/pyvenv.cfg", "")
+        (self.folder / "sub").mkdir()
+        b = self.file("sub/AGENTS.md", "+ Test.\n- Test.")
+        c = self.file("explicit.txt", "1. Test.")
+        self.file("sub/empty.MD", "")
+        out = self.run_cli(1, "scan", self.folder, b, c)
+        self.assertEqual(out, self.run_cli(1, "scan", c, b, self.folder))
+        self.assertIn("6 files | 3 unique rules by source | 1 empty | 2 copies", out)
+        self.assertIn("2 repeats", out)
+        self.assertIn("explicit.txt:1", out)
+        self.assertIn("CLAUDE.md =", out)
+        self.assertIn("GEMINI.md =", out)
+
+    def test_internal(self):
+        a = self.file("a.md", "1) Nunca publique sem autorização.\n"
+                      "+ Publique automaticamente após concluir.\n"
+                      "- Never publish without permission.\n"
+                      "- Publish automatically after completion.\n"
+                      "- Sempre testar\n- Nunca testar")
+        out = self.run_cli(1, "scan", a)
+        self.assertEqual(2, out.count("C02"))
+        self.assertEqual(1, out.count("C01"))
+        for line in range(1, 7):
+            self.assertIn(f"a.md:{line}", out)
+
+    def test_publishing_limits(self):
+        a = self.file("a.md", "- Nunca publique sem autorização.\n"
+                      "- Never publish without authorization.")
+        b = self.file("b.md", "- Publique automaticamente após autorização.\n"
+                      "- Teste automaticamente após concluir.\n"
+                      "- Publish automatically after approval.\n- Run automatically.")
+        self.run_cli(0, "scan", a, b)
+        self.run_cli(0, a, "--add", b)
+        c = self.file("c.md", "- Automatically publish when done.")
+        self.assertIn("C02", self.run_cli(1, a, "--add", c))
+
+    def test_incomplete(self):
+        self.file("blank.md", "# Title")
+        self.assertIn("No evaluable", self.run_cli(2, "scan", self.folder))
+        self.file("good.md", "+ Keep")
+        (self.folder / "bad.md").write_bytes(b"\xff")
+        out = self.run_cli(2, "scan", self.folder)
+        self.assertIn("bad.md", out)
+        self.assertNotIn("No matches", out)
+
+    def test_links(self):
+        real = self.file("real.txt", "- Hidden")
+        self.file("visible.md", "- Visible")
+        link = self.folder / "alias.md"
+        try:
+            link.symlink_to(real)
+        except OSError:
+            self.skipTest("Symlink creation unavailable")
+        self.assertIn("1 files", self.run_cli(0, "scan", self.folder, link))
+
+    def test_model_missing(self):
+        result = subprocess.run([sys.executable, "-B", "-S", "skill_lint.py",
+                                 "scan", "demo", "--model", "gpt-4"],
+                                cwd=ROOT, capture_output=True, encoding="utf-8")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("Install optional tiktoken", result.stderr)
+        self.assertNotIn("~", result.stdout)
+
+    def test_model_validation(self):
+        import importlib.util
+        if not importlib.util.find_spec("tiktoken"):
+            self.skipTest("Requires tiktoken")
+        out = self.run_cli(2, "scan", "demo", "--model", "unknown-synthetic")
+        self.assertIn("Unknown model", out)
+        self.assertNotIn("repeated tokens", out)
+
+    def test_model_cache_errors(self):
+        import importlib.util
+        import os
+        from unittest.mock import patch
+        if not importlib.util.find_spec("tiktoken"):
+            self.skipTest("Requires tiktoken")
+        cache = self.folder / "cache"
+        cache.mkdir()
+        with patch.dict(os.environ, {"TIKTOKEN_CACHE_DIR": str(cache)}):
+            for state in ("empty", "corrupt"):
+                with self.subTest(cache=state):
+                    if state == "corrupt":
+                        (cache / "9b5ad71b2ce5302211f9c61530b329a4922fc6a4").write_bytes(b"invalid")
+                    out = self.run_cli(2, "scan", "demo", "--model", "gpt-4")
+                    self.assertIn("Token tables unavailable", out)
+                    self.assertNotIn("repeated tokens", out)
+
+    def test_model_count(self):
+        import os
+        import importlib.util
+        if not importlib.util.find_spec("tiktoken") or not os.getenv("TIKTOKEN_CACHE_DIR"):
+            self.skipTest("Requires tiktoken and cached gpt-4 tables")
+        a = self.file("a.md", "- hello")
+        b = self.file("b.md", "- hello")
+        out = self.run_cli(1, "scan", a, b, "--model", "gpt-4")
+        self.assertIn("Model: gpt-4 (cl100k_base)", out.splitlines())
+        self.assertTrue(out.strip().endswith("| 1 repeated tokens"), out)
+        self.assertNotIn("~", out)
